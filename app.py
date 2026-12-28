@@ -8,7 +8,6 @@ import streamlit as st
 import tensorflow as tf
 from tensorflow.keras import layers, Model
 from tensorflow.keras.applications import MobileNetV2
-from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 
@@ -112,7 +111,6 @@ def load_split_models():
     full_model(np.zeros((1, SEQ_LEN, IMG_H, IMG_W, 3), dtype=np.float32))
     full_model.load_weights(MODEL_PATH)
 
-    # Split into lightweight per-frame encoder (runs in small batches) + temporal head
     single_frame_in = layers.Input(shape=(IMG_H, IMG_W, 3))
     f = full_model.get_layer("frame_cnn").layer(single_frame_in)
     f = full_model.get_layer("cbam").layer(f)
@@ -122,11 +120,11 @@ def load_split_models():
 
     seq_in = layers.Input(shape=(SEQ_LEN, 512))
     t = seq_in
+    prev_t = seq_in
     for layer in full_model.layers[5:]:
         if isinstance(layer, layers.Attention):
             t = layer([t, t])
         elif isinstance(layer, layers.Multiply):
-            # Re-apply attention weights from preceding Softmax layer
             t = layer([prev_t, t])
         else:
             if layer.name == "dense_4":
@@ -152,9 +150,9 @@ def extract_frames_fast(video_path):
         if idx % skip == 0:
             ret_dec, frame = cap.retrieve()
             if ret_dec:
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                frame_resized = cv2.resize(frame_rgb, (IMG_W, IMG_H))
-                frames.append(preprocess_input(frame_resized.astype(np.float32)))
+                # Match exact training pipeline: BGR order + [0, 1] float32 scaling
+                frame_resized = cv2.resize(frame, (IMG_W, IMG_H))
+                frames.append(frame_resized.astype(np.float32) / 255.0)
         idx += 1
 
     cap.release()
@@ -175,13 +173,12 @@ if uploaded_video is not None:
         tmp_path = tmp.name
 
     try:
-        with st.spinner("Extracting frames and running chunked spatio-temporal inference..."):
+        with st.spinner("Extracting frames and running spatio-temporal inference..."):
             frames = extract_frames_fast(tmp_path)
             if frames is None:
                 st.error("Could not decode frames from the uploaded video.")
             else:
                 frame_encoder, temporal_head = load_split_models()
-                # Edit: encoded 10 frames batch size to stay within limits of streamlit launch.
                 feats = frame_encoder.predict(frames, batch_size=10, verbose=0)
                 del frames
                 gc.collect()
