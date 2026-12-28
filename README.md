@@ -1,4 +1,3 @@
-The web interface can be accessed by: https://argus-drone-software-esjsh94mssippoww4cgqx8.streamlit.app/
 -----------------------------------------------------------------------------------
 1. The notebook shows the development of the final model ARGUS which is capable of classifying a video under 14 categories [13 violence, 1 normal/non-violence]:
 
@@ -10,6 +9,9 @@ The web interface can be accessed by: https://argus-drone-software-esjsh94mssipp
    
 Therefore, the final model includes, *"CNNs + CBAM (spatial attention + channel attention) + BiLSTMs + Temporal Attention"* 
 in its architecture for fulfilling the detection purpose.
+
+
+The web interface can be accessed by: https://argus-drone-software-esjsh94mssippoww4cgqx8.streamlit.app
 
 -------------------------------------------------------------------
 
