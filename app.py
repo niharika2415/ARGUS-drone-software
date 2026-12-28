@@ -1,3 +1,4 @@
+import gc
 import os
 import tempfile
 import cv2
@@ -9,10 +10,13 @@ from tensorflow.keras import layers, Model
 from tensorflow.keras.applications import MobileNetV2
 from tensorflow.keras.applications.mobilenet_v2 import preprocess_input
 
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+
 GDRIVE_FILE_ID = "10m2LIOOFww7eJi5wYwEs7EPrH6BfBtW5"
 MODEL_PATH = "argus_bestCBAM2_model_AM2bestacc.keras"
 SEQ_LEN = 100
 IMG_H, IMG_W = 224, 224
+CONF_THRESHOLD = 0.40
 
 CLASS_NAMES = [
     "Abuse", "Arrest", "Arson", "Assault", "Burglary",
@@ -100,33 +104,58 @@ def build_argus_model(seq_len=SEQ_LEN, img_size=(IMG_H, IMG_W), num_classes=len(
     return Model(frames_in, out, name="ARGUS_ViolenceDetector_CBAM")
 
 @st.cache_resource
-def load_argus_model():
+def load_split_models():
     if not os.path.exists(MODEL_PATH):
         gdown.download(id=GDRIVE_FILE_ID, output=MODEL_PATH, quiet=False)
-    model = build_argus_model()
-    dummy_input = np.zeros((1, SEQ_LEN, IMG_H, IMG_W, 3), dtype=np.float32)
-    model(dummy_input)
-    model.load_weights(MODEL_PATH)
-    return model
 
-def extract_frames(video_path, norm_mode="MobileNetV2 [-1, 1]"):
+    full_model = build_argus_model()
+    full_model(np.zeros((1, SEQ_LEN, IMG_H, IMG_W, 3), dtype=np.float32))
+    full_model.load_weights(MODEL_PATH)
+
+    # Split into lightweight per-frame encoder (runs in small batches) + temporal head
+    single_frame_in = layers.Input(shape=(IMG_H, IMG_W, 3))
+    f = full_model.get_layer("frame_cnn").layer(single_frame_in)
+    f = full_model.get_layer("cbam").layer(f)
+    f = full_model.get_layer("gap").layer(f)
+    f = full_model.get_layer("frame_fc").layer(f)
+    frame_encoder = Model(single_frame_in, f)
+
+    seq_in = layers.Input(shape=(SEQ_LEN, 512))
+    t = seq_in
+    for layer in full_model.layers[5:]:
+        if isinstance(layer, layers.Attention):
+            t = layer([t, t])
+        elif isinstance(layer, layers.Multiply):
+            # Re-apply attention weights from preceding Softmax layer
+            t = layer([prev_t, t])
+        else:
+            if layer.name == "dense_4":
+                prev_t = t
+            t = layer(t)
+    temporal_head = Model(seq_in, t)
+
+    del full_model
+    gc.collect()
+    return frame_encoder, temporal_head
+
+def extract_frames_fast(video_path):
     cap = cv2.VideoCapture(video_path)
-    frames = []
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     skip = max(total_frames // SEQ_LEN, 1)
 
-    for i in range(SEQ_LEN):
-        cap.set(cv2.CAP_PROP_POS_FRAMES, i * skip)
-        ret, frame = cap.read()
+    frames = []
+    idx = 0
+    while len(frames) < SEQ_LEN:
+        ret = cap.grab()
         if not ret:
             break
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame_resized = cv2.resize(frame_rgb, (IMG_W, IMG_H))
-        if norm_mode == "MobileNetV2 [-1, 1]":
-            processed = preprocess_input(frame_resized.astype(np.float32))
-        else:
-            processed = frame_resized.astype(np.float32) / 255.0
-        frames.append(processed)
+        if idx % skip == 0:
+            ret_dec, frame = cap.retrieve()
+            if ret_dec:
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                frame_resized = cv2.resize(frame_rgb, (IMG_W, IMG_H))
+                frames.append(preprocess_input(frame_resized.astype(np.float32)))
+        idx += 1
 
     cap.release()
     if not frames:
@@ -135,14 +164,8 @@ def extract_frames(video_path, norm_mode="MobileNetV2 [-1, 1]"):
         frames.append(frames[-1])
     return np.array(frames, dtype=np.float32)
 
-st.set_page_config(page_title="ARGUS Drone Surveillance", layout="centered")
 st.title("ARGUS: Drone Surveillance Anomaly Detector")
 st.caption("Spatio-Temporal Deep Learning (MobileNetV2 + CBAM + BiLSTM + Temporal Attention)")
-
-with st.sidebar:
-    st.header("Inference Settings")
-    conf_threshold = st.slider("Alert Confidence Threshold", 0.10, 0.90, 0.40, 0.05)
-    norm_mode = st.selectbox("Frame Normalization", ["MobileNetV2 [-1, 1]", "Rescale [0, 1]"])
 
 uploaded_video = st.file_uploader("Upload a surveillance clip (.mp4, .avi, .mov)", type=["mp4", "avi", "mov"])
 if uploaded_video is not None:
@@ -152,16 +175,21 @@ if uploaded_video is not None:
         tmp_path = tmp.name
 
     try:
-        with st.spinner("Loading model and running spatio-temporal inference..."):
-            frames = extract_frames(tmp_path, norm_mode=norm_mode)
+        with st.spinner("Extracting frames and running chunked spatio-temporal inference..."):
+            frames = extract_frames_fast(tmp_path)
             if frames is None:
                 st.error("Could not decode frames from the uploaded video.")
             else:
-                model = load_argus_model()
-                preds = model.predict(np.expand_dims(frames, axis=0))[0]
+                frame_encoder, temporal_head = load_split_models()
+                # Edit: encoded 10 frames batch size to stay within limits of streamlit launch.
+                feats = frame_encoder.predict(frames, batch_size=10, verbose=0)
+                del frames
+                gc.collect()
+
+                preds = temporal_head.predict(np.expand_dims(feats, axis=0), verbose=0)[0]
                 max_conf = float(np.max(preds))
                 pred_idx = int(np.argmax(preds))
-                pred_class = "Normal" if max_conf < conf_threshold else CLASS_NAMES[pred_idx]
+                pred_class = "Normal" if max_conf < CONF_THRESHOLD else CLASS_NAMES[pred_idx]
                 alert_status = "SOS Triggered" if pred_class != "Normal" else "No Threat"
 
                 if alert_status == "SOS Triggered":
